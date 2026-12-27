@@ -10,6 +10,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -18,7 +19,7 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
-from sheets import add_order_to_sheet, get_next_order_id, get_user_id_by_order_text
+from sheets import OrderSaveError, save_order_to_sheet, get_user_id_by_order_text
 
 load_dotenv()
 
@@ -121,27 +122,47 @@ async def process_final_text(message: Message, state: FSMContext, bot: Bot):
         await message.answer("Пожалуйста, отправьте текст работы текстом или фотографией.")
         return
 
-    print(">>> [LOG] Запрос ID у Google Sheets...")
-    # Оборачиваем в to_thread, чтобы не блокировать бота
-    order_id = await asyncio.to_thread(get_next_order_id)
-    print(f">>> [LOG] Получен ID: {order_id}")
+    # After an uncertain append, allow the same input to be retried without
+    # switching the reserved ID to another submission. file_unique_id is stable
+    # even if Telegram returns a new file_id for the same attachment.
+    if message.text:
+        content_key = ("text", message.text)
+    elif message.photo:
+        content_key = ("photo", message.photo[-1].file_unique_id)
+    else:
+        content_key = ("document", message.document.file_unique_id)
+    if data.get("pending_order_id") and tuple(data.get("pending_content_key", ())) != content_key:
+        await message.answer("Повторите то же последнее сообщение, чтобы завершить отправку заявки.")
+        return
 
-    print(">>> [LOG] Отправка данных в Google Sheets...")
-    sheets_success = await asyncio.to_thread(
-        add_order_to_sheet,
-        order_id=order_id,
-        user_id=message.from_user.id,
-        full_name=message.from_user.full_name,
-        username=message.from_user.username,
-        work_type=data.get('work_type'),
-        pages=data.get('pages'),
-        topic=data.get('topic'),
-        text_preview=text_for_sheet
-    )
-    print(f">>> [LOG] Результат записи в Sheets: {sheets_success}")
-    
-    if not sheets_success:
-        await bot.send_message(MODERATOR_GROUP_ID, f"⚠️ Ошибка записи в Sheets для заявки {order_id}")
+    order_id = data.get("saved_order_id")
+    if order_id is None:
+        try:
+            # The entire allocation and write run together in one worker call.
+            order_id = await asyncio.to_thread(
+                save_order_to_sheet,
+                user_id=message.from_user.id,
+                full_name=message.from_user.full_name,
+                username=message.from_user.username,
+                work_type=data.get('work_type'),
+                pages=data.get('pages'),
+                topic=data.get('topic'),
+                text_preview=text_for_sheet,
+                reserved_order_id=data.get("pending_order_id")
+            )
+        except OrderSaveError as e:
+            if e.order_id is not None:
+                await state.update_data(pending_order_id=e.order_id, pending_content_key=content_key)
+            await message.answer(
+                "⚠️ Не удалось подтвердить запись заявки. "
+                "Черновик остался в текущем диалоге. Повторите последнее сообщение позже."
+            )
+            return
+        await state.update_data(
+            saved_order_id=order_id,
+            pending_order_id=order_id,
+            pending_content_key=content_key
+        )
 
     summary = (
         f"🆕 <b>Заявка {order_id}</b>\n\n"
@@ -157,25 +178,29 @@ async def process_final_text(message: Message, state: FSMContext, bot: Bot):
 
     print(">>> [LOG] Отправка сводки в группу...")
     try:
-        summary_msg = await bot.send_message(
-            chat_id=MODERATOR_GROUP_ID,
-            text=summary,
-            parse_mode=ParseMode.HTML
-        )
-        
-        if data.get('handwriting_photo'):
+        summary_message_id = data.get("moderator_summary_message_id")
+        if summary_message_id is None:
+            summary_msg = await bot.send_message(
+                chat_id=MODERATOR_GROUP_ID,
+                text=summary,
+                parse_mode=ParseMode.HTML
+            )
+            summary_message_id = summary_msg.message_id
+            await state.update_data(moderator_summary_message_id=summary_message_id)
+
+        if data.get('handwriting_photo') and not data.get("handwriting_sent"):
             print(">>> [LOG] Отправка фото почерка в группу...")
             await bot.send_photo(
                 chat_id=MODERATOR_GROUP_ID,
                 photo=data['handwriting_photo'],
                 caption=f"✍️ Почерк (Заявка {order_id})",
-                reply_to_message_id=summary_msg.message_id
+                reply_to_message_id=summary_message_id
             )
+            await state.update_data(handwriting_sent=True)
 
-        if message.photo:
-            await message.send_copy(chat_id=MODERATOR_GROUP_ID, reply_to_message_id=summary_msg.message_id)
-        elif message.document:
-            await message.send_copy(chat_id=MODERATOR_GROUP_ID, reply_to_message_id=summary_msg.message_id)
+        if (message.photo or message.document) and not data.get("content_sent"):
+            await message.send_copy(chat_id=MODERATOR_GROUP_ID, reply_to_message_id=summary_message_id)
+            await state.update_data(content_sent=True)
 
         print(">>> [LOG] Отправка подтверждения пользователю...")
         await message.answer(
@@ -184,14 +209,14 @@ async def process_final_text(message: Message, state: FSMContext, bot: Bot):
             parse_mode=ParseMode.HTML
         )
         print(">>> [LOG] Заявка успешно обработана!")
-        
+        await state.clear()
+
     except Exception as e:
         logging.error(f"Ошибка при отправке в группу: {e}")
-        await message.answer("⚠️ Произошла ошибка при отправке. Попробуйте позже.")
-    finally:
-        # Обязательно очищаем состояние, чтобы бот не завис в ожидании
-        await state.clear()
-        print(">>> [LOG] Состояние очищено.")
+        await message.answer(
+            "⚠️ Заявка записана, но не удалось завершить отправку. "
+            "Повторите последнее сообщение позже."
+        )
 
 # =====================================================================
 # ЛОГИКА ОТВЕТОВ
@@ -273,7 +298,7 @@ async def user_reply_handler(message: Message, bot: Bot):
 # --- Запуск ---
 async def main():
     bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher()
+    dp = Dispatcher(events_isolation=SimpleEventIsolation())
     dp.include_router(router)
     logging.info("Бот запущен и готов к работе.")
     await dp.start_polling(bot)
