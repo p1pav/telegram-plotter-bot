@@ -3,6 +3,7 @@ import logging
 import sys
 import os
 import re
+from html import escape
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -105,9 +106,14 @@ async def process_final_text(message: Message, state: FSMContext, bot: Bot):
     print(">>> [LOG] Начало обработки финального текста")
     data = await state.get_data()
     
+    # Keep the summary short, but copy the original text if it does not fit.
+    copy_full_text = bool(message.text and len(message.text) > 100)
+
     if message.text:
         content_type = "📝 Текстом"
-        content_preview = message.text[:100] + "..." if len(message.text) > 100 else message.text
+        content_preview = message.text[:100] + "..." if copy_full_text else message.text
+        if copy_full_text:
+            content_type += " (полный текст — отдельным сообщением ниже)"
         text_for_sheet = message.text
     elif message.photo:
         content_type = "🖼 Фотографией"
@@ -145,14 +151,14 @@ async def process_final_text(message: Message, state: FSMContext, bot: Bot):
 
     summary = (
         f"🆕 <b>Заявка {order_id}</b>\n\n"
-        f"👤 <b>Пользователь:</b> {message.from_user.full_name}\n"
+        f"👤 <b>Пользователь:</b> {escape(message.from_user.full_name)}\n"
         f"🆔 <b>ID:</b> <code>{message.from_user.id}</code>\n"
-        f"🔗 <b>Юзернейм:</b> @{message.from_user.username if message.from_user.username else 'скрыт'}\n\n"
-        f"📂 <b>Тип:</b> {data.get('work_type').capitalize()}\n"
-        f"📄 <b>Страниц:</b> {data.get('pages')}\n"
-        f"💡 <b>Тема:</b> {data.get('topic')}\n"
+        f"🔗 <b>Юзернейм:</b> @{escape(message.from_user.username or 'скрыт')}\n\n"
+        f"📂 <b>Тип:</b> {escape(data.get('work_type').capitalize())}\n"
+        f"📄 <b>Страниц:</b> {escape(str(data.get('pages')))}\n"
+        f"💡 <b>Тема:</b> {escape(str(data.get('topic')))}\n"
         f"✍️ <b>Текст работы:</b> {content_type}\n"
-        f"<blockquote>{content_preview}</blockquote>"
+        f"<blockquote>{escape(content_preview)}</blockquote>"
     )
 
     print(">>> [LOG] Отправка сводки в группу...")
@@ -172,9 +178,16 @@ async def process_final_text(message: Message, state: FSMContext, bot: Bot):
                 reply_to_message_id=summary_msg.message_id
             )
 
-        if message.photo:
-            await message.send_copy(chat_id=MODERATOR_GROUP_ID, reply_to_message_id=summary_msg.message_id)
-        elif message.document:
+        if copy_full_text:
+            # Telegram copies the already accepted message without adding metadata
+            # to its text, so even a maximum-length message is preserved intact.
+            await bot.copy_message(
+                chat_id=MODERATOR_GROUP_ID,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+                reply_to_message_id=summary_msg.message_id,
+            )
+        elif message.photo or message.document:
             await message.send_copy(chat_id=MODERATOR_GROUP_ID, reply_to_message_id=summary_msg.message_id)
 
         print(">>> [LOG] Отправка подтверждения пользователю...")
